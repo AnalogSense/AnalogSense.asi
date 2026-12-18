@@ -1,5 +1,9 @@
 #include "game_cyberpunk2077.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <mutex>
 #include <vector>
@@ -15,48 +19,69 @@
 
 using namespace soup;
 
-static DetourHook UserMappingAxis_OnButtonChange_hook;
-static DetourHook UserMapping_AddMapping_hook;
+// Since 2.51, UserMappingAxis::OnButtonChange is inlined into its only caller, so we can no longer hook it.
+// Instead, after each ContextManager::ProcessInput, we walk the axis mappings ourselves and overwrite the value of every axis button.
+
 static DetourHook ContextManager_ProcessInput_hook;
 
-static std::mutex map_mtx;
-static std::vector<std::pair<int, float*>> map;
+static std::mutex keys_mtx;
+static std::vector<uint16_t> keys; // keys that were seen pressed on an axis mapping
+static void* last_user_mapping = nullptr;
 
-struct FakeAxisInput
+struct AxisButton
 {
 	uint16_t key;
 	float value;
 	bool pressed;
 };
-static_assert(offsetof(FakeAxisInput, pressed) == 8);
+static_assert(offsetof(AxisButton, value) == 4);
+static_assert(offsetof(AxisButton, pressed) == 8);
+static_assert(sizeof(AxisButton) == 12);
 
-static FakeAxisInput* __fastcall UserMappingAxis_OnButtonChange_detour(void* _this, void* action, uint16_t key, bool pressed)
+// UserMapping (ContextManager + 0x8) + 0x60 -> hash map of axis mappings.
+// Layout as accessed by the 2.51 input code:
+//   map  + 0x00: uint32_t* buckets (node index, 0xFFFFFFFF = none)
+//   map  + 0x08: uint32_t size
+//   map  + 0x0C: uint32_t bucket count
+//   map  + 0x10: uint8_t* nodes
+//   map  + 0x1C: uint32_t node stride
+//   node + 0x00: uint32_t next node index
+//   node + 0x20: AxisButton* buttons
+//   node + 0x2C: uint32_t button count
+template <typename F>
+static void for_each_axis_button(void* user_mapping, F&& f)
 {
-	FakeAxisInput* input = reinterpret_cast<decltype(&UserMappingAxis_OnButtonChange_detour)>(UserMappingAxis_OnButtonChange_hook.original)(_this, action, key, pressed);
-	std::lock_guard lock(map_mtx);
-	for (const auto& e : map)
+	if (!user_mapping)
 	{
-		if (e.first == key && e.second == &input->value)
+		return;
+	}
+	auto map = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(user_mapping) + 0x60);
+	if (!map || *reinterpret_cast<uint32_t*>(map + 0x08) == 0)
+	{
+		return;
+	}
+	auto buckets = *reinterpret_cast<uint32_t**>(map);
+	const auto bucket_count = *reinterpret_cast<uint32_t*>(map + 0x0C);
+	auto nodes = *reinterpret_cast<uint8_t**>(map + 0x10);
+	const auto node_stride = *reinterpret_cast<uint32_t*>(map + 0x1C);
+	if (!buckets || !nodes)
+	{
+		return;
+	}
+	for (uint32_t b = 0; b != bucket_count; ++b)
+	{
+		for (uint32_t i = buckets[b]; i != 0xFFFFFFFF; )
 		{
-			return input;
+			auto node = nodes + static_cast<size_t>(i) * node_stride;
+			auto buttons = *reinterpret_cast<AxisButton**>(node + 0x20);
+			const auto num_buttons = *reinterpret_cast<uint32_t*>(node + 0x2C);
+			for (uint32_t j = 0; j != num_buttons; ++j)
+			{
+				f(buttons[j]);
+			}
+			i = *reinterpret_cast<uint32_t*>(node);
 		}
 	}
-	map.emplace_back(key, &input->value);
-	return input;
-}
-
-static bool __fastcall UserMapping_AddMapping_detour(void* _this, uint16_t rawKey, void* mappedKey, uint64_t newArg4, uint64_t newArg5, int type, float extraData, void* presetName, float thresholdPress, float thresholdRelease, unsigned int overridableID, unsigned int joinID)
-{
-	{
-		std::lock_guard lock(map_mtx);
-		if (!map.empty())
-		{
-			std::cout << "flushing map" << std::endl;
-			map.clear();
-		}
-	}
-
-	return reinterpret_cast<decltype(&UserMapping_AddMapping_detour)>(UserMapping_AddMapping_hook.original)(_this, rawKey, mappedKey, newArg4, newArg5, type, extraData, presetName, thresholdPress, thresholdRelease, overridableID, joinID);
 }
 
 static void __fastcall ContextManager_ProcessInput_detour(void* _this, float dt, void* cache, uint64_t time)
@@ -64,11 +89,21 @@ static void __fastcall ContextManager_ProcessInput_detour(void* _this, float dt,
 	reinterpret_cast<decltype(&ContextManager_ProcessInput_detour)>(ContextManager_ProcessInput_hook.original)(_this, dt, cache, time);
 
 	{
-		std::lock_guard lock(map_mtx);
-		for (const auto& e : map)
+		std::lock_guard lock(keys_mtx);
+		last_user_mapping = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(_this) + 0x8);
+		for_each_axis_button(last_user_mapping, [](AxisButton& button)
 		{
-			*e.second = std::copysign(analogsense_transform_value(wooting_analog_read_analog(e.first)), *e.second);
-		}
+			const bool known = std::find(keys.begin(), keys.end(), button.key) != keys.end();
+			if (!known)
+			{
+				if (!button.pressed)
+				{
+					return;
+				}
+				keys.emplace_back(button.key);
+			}
+			button.value = std::copysign(analogsense_transform_value(wooting_analog_read_analog(button.key)), button.value);
+		});
 	}
 
 	analogsense_on_input_tick();
@@ -76,51 +111,22 @@ static void __fastcall ContextManager_ProcessInput_detour(void* _this, float dt,
 
 void cyberpunk2077_init()
 {
+	auto ContextManager_ProcessInput = Module(nullptr).range.scan(Pattern("48 89 5C 24 ? 48 89 6C 24 ? 56 57 41 54 41 56 41 57 48 81 EC ? ? ? ? 4C 89 89 ? ? ? ? 4C 8B F1 48 83 C1 28 0F 29 B4 24 ? ? ? ? 4D 8B F8 0F 28 F1")).as<void*>();
+	std::cout << "ContextManager_ProcessInput = " << ContextManager_ProcessInput << std::endl;
+	if (!ContextManager_ProcessInput)
 	{
-		auto UserMappingAxis_OnButtonChange = Module(nullptr).range.scan(Pattern("48 8B C4 48 89 58 08 48 89 50 10 57 48 83 EC 40 41 0F B7 F8")).as<void*>();
-		std::cout << "UserMappingAxis_OnButtonChange = " << UserMappingAxis_OnButtonChange << std::endl;
-
-		UserMappingAxis_OnButtonChange_hook.detour = reinterpret_cast<void*>(&UserMappingAxis_OnButtonChange_detour);
-		UserMappingAxis_OnButtonChange_hook.target = UserMappingAxis_OnButtonChange;
-		UserMappingAxis_OnButtonChange_hook.create();
-		UserMappingAxis_OnButtonChange_hook.enable();
+		std::cout << "Pattern scan failed, this game version is not supported." << std::endl;
+		return;
 	}
 
-	{
-		auto UserMapping_AddMapping = Module(nullptr).range.scan(Pattern("48 89 5C 24 18 48 89 6C 24 20 56 57 41 56 48 83 EC 70 0F B6 B4 24 B8 00 00 00 49 8B F9 49 8B D8 0F B7 EA 4C 8B F1 40 80 FE 03")).as<void*>();
-		std::cout << "UserMapping_AddMapping = " << UserMapping_AddMapping << std::endl;
-
-		UserMapping_AddMapping_hook.detour = reinterpret_cast<void*>(&UserMapping_AddMapping_detour);
-		UserMapping_AddMapping_hook.target = UserMapping_AddMapping;
-		UserMapping_AddMapping_hook.create();
-		UserMapping_AddMapping_hook.enable();
-	}
-
-	{
-		auto ContextManager_ProcessInput = Module(nullptr).range.scan(Pattern("48 89 5C 24 10 48 89 74 24 18 55 57 41 54 41 56 41 57 48 8B EC 48 83 EC 50 4C 8D 61 28")).as<void*>();
-		std::cout << "ContextManager_ProcessInput = " << ContextManager_ProcessInput << std::endl;
-
-		ContextManager_ProcessInput_hook.detour = reinterpret_cast<void*>(&ContextManager_ProcessInput_detour);
-		ContextManager_ProcessInput_hook.target = ContextManager_ProcessInput;
-		ContextManager_ProcessInput_hook.create();
-		ContextManager_ProcessInput_hook.enable();
-	}
+	ContextManager_ProcessInput_hook.detour = reinterpret_cast<void*>(&ContextManager_ProcessInput_detour);
+	ContextManager_ProcessInput_hook.target = ContextManager_ProcessInput;
+	ContextManager_ProcessInput_hook.create();
+	ContextManager_ProcessInput_hook.enable();
 }
 
 void cyberpunk2077_deinit()
 {
-	if (UserMapping_AddMapping_hook.isCreated())
-	{
-		UserMapping_AddMapping_hook.disable();
-		UserMapping_AddMapping_hook.destroy();
-	}
-
-	if (UserMappingAxis_OnButtonChange_hook.isCreated())
-	{
-		UserMappingAxis_OnButtonChange_hook.disable();
-		UserMappingAxis_OnButtonChange_hook.destroy();
-	}
-
 	if (ContextManager_ProcessInput_hook.isCreated())
 	{
 		ContextManager_ProcessInput_hook.disable();
@@ -128,10 +134,13 @@ void cyberpunk2077_deinit()
 	}
 
 	{
-		std::lock_guard lock(map_mtx);
-		for (const auto& e : map)
+		std::lock_guard lock(keys_mtx);
+		for_each_axis_button(last_user_mapping, [](AxisButton& button)
 		{
-			*e.second = std::copysign(1.0f, *e.second);
-		}
+			if (std::find(keys.begin(), keys.end(), button.key) != keys.end())
+			{
+				button.value = std::copysign(1.0f, button.value);
+			}
+		});
 	}
 }
